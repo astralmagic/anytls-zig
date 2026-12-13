@@ -100,16 +100,42 @@ pub fn resolverMain(a: Allocator, host: []const u8) !void {
         try std.fs.File.stdout().writeAll(&rec);
     }
 }
+fn selfExeForResolver(a: Allocator) !struct { path: []const u8, owned: bool } {
+    if (@import("builtin").os.tag == .linux) {
+        if (posix.access("/proc/self/exe", posix.X_OK)) |_| {
+            return .{ .path = "/proc/self/exe", .owned = false };
+        } else |_| {
+            // UPX 4.x stubs on older kernels (e.g. Linux 2.6.36) unmap the packed
+            // file so /proc/self/exe becomes ENOENT; fall back to argv[0].
+            if (std.os.argv.len > 0) {
+                const arg0 = std.mem.sliceTo(std.os.argv[0], 0);
+                if (arg0.len > 0) return .{ .path = arg0, .owned = false };
+            }
+            return error.FileNotFound;
+        }
+    }
+    return .{ .path = try std.fs.selfExePathAlloc(a), .owned = true };
+}
+
+fn resolveDirect(a: Allocator, host: []const u8, port: u16) ![]Address {
+    const list = try std.net.getAddressList(a, host, port);
+    defer list.deinit();
+    if (list.addrs.len == 0) return error.UnknownHostName;
+    const out = try a.dupe(Address, list.addrs);
+    dnsCacheStore(host, out);
+    return out;
+}
+
 fn resolve(a: Allocator, host: []const u8, port: u16, end: i64) ![]Address {
     if (Address.parseIp(host, port)) |ip| return a.dupe(Address, &.{ip}) else |_| {}
     if (try dnsCacheLookup(a, host, port)) |cached| return cached;
-    const exe = if (@import("builtin").os.tag == .linux) "/proc/self/exe" else try std.fs.selfExePathAlloc(a);
-    defer if (@import("builtin").os.tag != .linux) a.free(exe);
-    var child = std.process.Child.init(&.{ exe, "--resolve-host", host }, a);
+    const exe_info = selfExeForResolver(a) catch return resolveDirect(a, host, port);
+    defer if (exe_info.owned) a.free(exe_info.path);
+    var child = std.process.Child.init(&.{ exe_info.path, "--resolve-host", host }, a);
     child.stdin_behavior = .Ignore;
     child.stderr_behavior = .Ignore;
     child.stdout_behavior = .Pipe;
-    try child.spawn();
+    child.spawn() catch return resolveDirect(a, host, port);
     var waited = false;
     defer if (!waited) {
         posix.kill(child.id, posix.SIG.KILL) catch {};

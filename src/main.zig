@@ -2,6 +2,23 @@ const std = @import("std");
 const build_options = @import("build_options");
 const posix = std.posix;
 
+pub const std_options: std.Options = .{
+    .cryptoRandomSeed = compatCryptoRandomSeed,
+};
+
+fn compatCryptoRandomSeed(buffer: []u8) void {
+    posix.getrandom(buffer) catch {
+        const file = std.fs.openFileAbsolute("/dev/urandom", .{}) catch @panic("failed to open /dev/urandom");
+        defer file.close();
+        var filled: usize = 0;
+        while (filled < buffer.len) {
+            const n = file.read(buffer[filled..]) catch @panic("failed to read /dev/urandom");
+            if (n == 0) @panic("unexpected EOF reading /dev/urandom");
+            filled += n;
+        }
+    };
+}
+
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const padding = @import("padding.zig");
@@ -261,6 +278,21 @@ fn parseServerUri(allocator: Allocator, value: []const u8, cfg: *Config) !void {
     }
 }
 
+fn readFileAllocCompat(allocator: Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    var file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        const n = try file.read(&chunk);
+        if (n == 0) break;
+        if (out.items.len + n > max_bytes) return error.FileTooBig;
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn readTextFileTrimmed(allocator: Allocator, path: []const u8) ![]const u8 {
     const max_bytes = 64 * 1024;
     var file = try std.fs.cwd().openFile(path, .{});
@@ -384,7 +416,7 @@ fn parseArgsMulti(allocator: Allocator) ![]Config {
     }
 
     if (config_path) |path| {
-        const raw = try std.fs.cwd().readFileAlloc(allocator, path, 4 * 1024 * 1024);
+        const raw = try readFileAllocCompat(allocator, path, 4 * 1024 * 1024);
         return try parseConfigJson(allocator, raw);
     }
 
@@ -1104,6 +1136,31 @@ fn handleSocksThread(allocator: Allocator, client: std.net.Stream, pool: *Sessio
     handleSocks(allocator, client, pool) catch |err| std.log.err("connection failed: {}", .{err});
 }
 
+fn listenTcpCompat(address: std.net.Address, kernel_backlog: u31) !std.net.Server {
+    const sock_flags = posix.SOCK.STREAM | posix.SOCK.CLOEXEC;
+    const proto: u32 = if (address.any.family == posix.AF.UNIX) 0 else posix.IPPROTO.TCP;
+    const sockfd = try posix.socket(address.any.family, sock_flags, proto);
+    var s: std.net.Server = .{
+        .listen_address = undefined,
+        .stream = .{ .handle = sockfd },
+    };
+    errdefer s.stream.close();
+
+    try posix.setsockopt(sockfd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
+    if (@hasDecl(posix.SO, "REUSEPORT") and address.any.family != posix.AF.UNIX) {
+        posix.setsockopt(sockfd, posix.SOL.SOCKET, posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1))) catch |err| switch (err) {
+            error.InvalidProtocolOption, error.OperationNotSupported => {},
+            else => return err,
+        };
+    }
+
+    var socklen = address.getOsSockLen();
+    try posix.bind(sockfd, &address.any, socklen);
+    try posix.listen(sockfd, kernel_backlog);
+    try posix.getsockname(sockfd, &s.listen_address.any, &socklen);
+    return s;
+}
+
 pub fn main() !void {
     const allocator = std.heap.c_allocator;
     var args_arena = std.heap.ArenaAllocator.init(allocator);
@@ -1143,7 +1200,7 @@ pub fn main() !void {
             .handshakes = &shared_handshakes,
         };
         const listen_addr = try std.net.Address.parseIp(cfg_copy.listen_host, cfg_copy.listen_port);
-        servers[i] = try listen_addr.listen(.{ .reuse_address = true, .kernel_backlog = 256 });
+        servers[i] = try listenTcpCompat(listen_addr, 256);
         pfds[i] = .{ .fd = servers[i].stream.handle, .events = posix.POLL.IN, .revents = 0 };
         if (configs.len <= 8) {
             std.log.info("{s} listening {s}:{} => {s}:{} sni={s} insecure={}", .{ client_name, cfg_copy.listen_host, cfg_copy.listen_port, cfg_copy.server_host, cfg_copy.server_port, cfg_copy.sni, cfg_copy.insecure });

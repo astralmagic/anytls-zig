@@ -48,6 +48,27 @@ const CONNECTION_THREAD_STACK_SIZE = 256 * 1024;
 const TCP_IDLE_TIMEOUT_MS: i64 = 300_000;
 const UDP_IDLE_TIMEOUT_MS: i64 = 60_000;
 
+const AtomicSlots = struct {
+    active: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    limit: usize = MAX_CONCURRENT_CONNS,
+
+    fn tryAcquire(self: *AtomicSlots) bool {
+        var cur = self.active.load(.monotonic);
+        while (cur < self.limit) {
+            if (self.active.cmpxchgWeak(cur, cur + 1, .acquire, .monotonic)) |actual| {
+                cur = actual;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn release(self: *AtomicSlots) void {
+        _ = self.active.fetchSub(1, .release);
+    }
+};
+
 const Config = struct {
     listen_host: []const u8 = "127.0.0.1",
     listen_port: u16 = 18081,
@@ -56,7 +77,7 @@ const Config = struct {
     sni: []const u8 = "",
     password: []const u8 = "",
     trust: std.crypto.Certificate.Bundle = .{},
-    insecure: bool = true,
+    insecure: bool = false,
     reuse: bool = true,
     dial_seconds: u32 = 10,
     idle_seconds: u32 = 30,
@@ -98,6 +119,7 @@ const TlsConn = struct {
     }
 
     fn connectWithTlsHost(allocator: Allocator, server_host: []const u8, server_port: u16, tls_host: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle, end: i64, guard: *dial.Handshakes) !*TlsConn {
+        if (!insecure and tls_host.len == 0) return error.MissingTlsVerificationHost;
         const self = try allocator.create(TlsConn);
         errdefer allocator.destroy(self);
 
@@ -128,7 +150,6 @@ const TlsConn = struct {
                 .ca = if (insecure) .no_verification else .{ .bundle = trust },
                 .read_buffer = tls_read_buffer,
                 .write_buffer = socket_write_buffer,
-                .allow_truncation_attacks = true,
             },
         ) catch |err| {
             _ = try dial.remaining(end);
@@ -171,8 +192,8 @@ fn printUsage() void {
         \\  -p, --password VALUE    AnyTLS password
         \\  --password-file PATH    Read AnyTLS password from file
         \\  -sni VALUE              TLS SNI
-        \\  --insecure              Disable CA verification, default
-        \\  --verify                Enable system CA and host verification
+        \\  --insecure              Disable CA and host verification
+        \\  --verify                Enable system CA and host verification (default)
         \\  --dial-timeout SEC       Total DNS, TCP and TLS setup time (default 10)
         \\  --idle-session-timeout SEC           Idle lifetime (default 30)
         \\  --idle-session-check-interval SEC    Idle sweep period (default 6)
@@ -326,7 +347,7 @@ const JsonEndpoint = struct {
     server: []const u8,
     password: []const u8,
     sni: []const u8 = "",
-    insecure: bool = true,
+    insecure: bool = false,
     reuse: bool = true,
     dial_timeout: u32 = 10,
     idle_session_timeout: u32 = 30,
@@ -364,6 +385,8 @@ fn parseConfigJson(allocator: Allocator, raw: []const u8) ![]Config {
 
 fn parseArgsMulti(allocator: Allocator) ![]Config {
     var cfg = Config{};
+    var explicit_verify = false;
+    var explicit_insecure = false;
     var config_path: ?[]const u8 = null;
     var args = try std.process.argsWithAllocator(allocator);
     defer args.deinit();
@@ -401,8 +424,10 @@ fn parseArgsMulti(allocator: Allocator) ![]Config {
         } else if (std.mem.eql(u8, arg, "-dr") or std.mem.eql(u8, arg, "--no-reuse")) {
             cfg.reuse = false;
         } else if (std.mem.eql(u8, arg, "--insecure")) {
+            explicit_insecure = true;
             cfg.insecure = true;
         } else if (std.mem.eql(u8, arg, "--verify")) {
+            explicit_verify = true;
             cfg.insecure = false;
         } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "version") or std.mem.eql(u8, arg, "-V")) {
             try std.fs.File.stdout().writeAll(version ++ "\n");
@@ -414,6 +439,10 @@ fn parseArgsMulti(allocator: Allocator) ![]Config {
             dieUsage();
         }
     }
+
+    if (explicit_verify and explicit_insecure) dieUsage();
+    if (explicit_verify) cfg.insecure = false;
+    if (explicit_insecure) cfg.insecure = true;
 
     if (config_path) |path| {
         const raw = try readFileAllocCompat(allocator, path, 4 * 1024 * 1024);
@@ -922,7 +951,7 @@ const SessionPool = struct {
     allocator: Allocator,
     cfg: Config,
     mutex: std.Thread.Mutex = .{},
-    slots: *std.Thread.Semaphore,
+    slots: *AtomicSlots,
     idle: [IDLE_SESSION_SLOTS]?*Session = @splat(null),
     serial: u64 = 0,
     padding_factory: padding.Factory,
@@ -1132,7 +1161,7 @@ fn setNoDelay(fd: posix.fd_t) !void {
 }
 
 fn handleSocksThread(allocator: Allocator, client: std.net.Stream, pool: *SessionPool) void {
-    defer pool.slots.post();
+    defer pool.slots.release();
     handleSocks(allocator, client, pool) catch |err| std.log.err("connection failed: {}", .{err});
 }
 
@@ -1181,7 +1210,7 @@ pub fn main() !void {
     if (need_trust) shared_trust = try @import("trust.zig").load(allocator);
     defer if (need_trust) shared_trust.deinit(allocator);
 
-    var shared_slots: std.Thread.Semaphore = .{ .permits = MAX_CONCURRENT_CONNS };
+    var shared_slots: AtomicSlots = .{ .limit = MAX_CONCURRENT_CONNS };
     var shared_handshakes: dial.Handshakes = .{};
     (try std.Thread.spawn(.{}, dial.Handshakes.run, .{&shared_handshakes})).detach();
 
@@ -1214,17 +1243,19 @@ pub fn main() !void {
 
     if (configs.len == 1) {
         while (true) {
-            shared_slots.wait();
             const conn = servers[0].accept() catch |err| {
-                shared_slots.post();
                 std.log.err("accept failed: {}", .{err});
                 std.Thread.sleep(100 * std.time.ns_per_ms);
                 continue;
             };
+            if (!shared_slots.tryAcquire()) {
+                conn.stream.close();
+                continue;
+            }
             const t = std.Thread.spawn(.{ .stack_size = CONNECTION_THREAD_STACK_SIZE }, handleSocksThread, .{ allocator, conn.stream, &pools[0] }) catch |err| {
                 std.log.err("spawn connection failed: {}", .{err});
                 conn.stream.close();
-                shared_slots.post();
+                shared_slots.release();
                 continue;
             };
             t.detach();
@@ -1240,16 +1271,18 @@ pub fn main() !void {
             for (pfds, 0..) |*pfd, i| {
                 if ((pfd.revents & posix.POLL.IN) == 0) continue;
                 pfd.revents = 0;
-                shared_slots.wait();
                 const conn = servers[i].accept() catch |err| {
-                    shared_slots.post();
                     std.log.err("accept failed on endpoint {}: {}", .{ i, err });
                     continue;
                 };
+                if (!shared_slots.tryAcquire()) {
+                    conn.stream.close();
+                    continue;
+                }
                 const t = std.Thread.spawn(.{ .stack_size = CONNECTION_THREAD_STACK_SIZE }, handleSocksThread, .{ allocator, conn.stream, &pools[i] }) catch |err| {
                     std.log.err("spawn connection failed: {}", .{err});
                     conn.stream.close();
-                    shared_slots.post();
+                    shared_slots.release();
                     continue;
                 };
                 t.detach();
@@ -1277,4 +1310,29 @@ test "parseConfigJson parses multi-endpoint config" {
     try std.testing.expectEqual(@as(u16, 8443), cfgs[1].server_port);
     try std.testing.expectEqual(false, cfgs[1].insecure);
     try std.testing.expectEqual(true, cfgs[1].reuse);
+}
+
+test "security defaults enable TLS verification for CLI and JSON endpoints" {
+    const default_cfg = Config{};
+    try std.testing.expectEqual(false, default_cfg.insecure);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raw =
+        \\{"endpoints":[{"listen":"127.0.0.1:24003","server":"secure.example.com:443","password":"p"}]}
+    ;
+    const cfgs = try parseConfigJson(arena.allocator(), raw);
+    try std.testing.expectEqual(@as(usize, 1), cfgs.len);
+    try std.testing.expectEqual(false, cfgs[0].insecure);
+}
+
+test "AtomicSlots enforces admission cap and fails fast without blocking" {
+    var slots: AtomicSlots = .{ .limit = 2 };
+    try std.testing.expect(slots.tryAcquire());
+    try std.testing.expect(slots.tryAcquire());
+    try std.testing.expect(!slots.tryAcquire());
+    slots.release();
+    try std.testing.expect(slots.tryAcquire());
+    slots.release();
+    slots.release();
 }

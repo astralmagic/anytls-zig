@@ -383,6 +383,14 @@ fn parseConfigJson(allocator: Allocator, raw: []const u8) ![]Config {
     return list;
 }
 
+fn applyCliTlsOverride(configs: []Config, explicit_verify: bool, explicit_insecure: bool) void {
+    if (explicit_verify) {
+        for (configs) |*c| c.insecure = false;
+    } else if (explicit_insecure) {
+        for (configs) |*c| c.insecure = true;
+    }
+}
+
 fn parseArgsMulti(allocator: Allocator) ![]Config {
     var cfg = Config{};
     var explicit_verify = false;
@@ -441,17 +449,18 @@ fn parseArgsMulti(allocator: Allocator) ![]Config {
     }
 
     if (explicit_verify and explicit_insecure) dieUsage();
-    if (explicit_verify) cfg.insecure = false;
-    if (explicit_insecure) cfg.insecure = true;
 
     if (config_path) |path| {
         const raw = try readFileAllocCompat(allocator, path, 4 * 1024 * 1024);
-        return try parseConfigJson(allocator, raw);
+        const list = try parseConfigJson(allocator, raw);
+        applyCliTlsOverride(list, explicit_verify, explicit_insecure);
+        return list;
     }
 
     if (cfg.server_host.len == 0 or cfg.password.len == 0) dieUsage();
     const list = try allocator.alloc(Config, 1);
     list[0] = cfg;
+    applyCliTlsOverride(list, explicit_verify, explicit_insecure);
     return list;
 }
 
@@ -1324,6 +1333,26 @@ test "security defaults enable TLS verification for CLI and JSON endpoints" {
     const cfgs = try parseConfigJson(arena.allocator(), raw);
     try std.testing.expectEqual(@as(usize, 1), cfgs.len);
     try std.testing.expectEqual(false, cfgs[0].insecure);
+}
+
+test "explicit CLI --verify and --insecure override JSON endpoint settings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raw =
+        \\{"endpoints":[
+        \\  {"listen":"127.0.0.1:24001","server":"a.example.com:443","password":"p1","insecure":true},
+        \\  {"listen":"127.0.0.1:24002","server":"b.example.com:443","password":"p2","insecure":false}
+        \\]}
+    ;
+    const verified = try parseConfigJson(arena.allocator(), raw);
+    applyCliTlsOverride(verified, true, false);
+    try std.testing.expectEqual(false, verified[0].insecure);
+    try std.testing.expectEqual(false, verified[1].insecure);
+
+    const insecure = try parseConfigJson(arena.allocator(), raw);
+    applyCliTlsOverride(insecure, false, true);
+    try std.testing.expectEqual(true, insecure[0].insecure);
+    try std.testing.expectEqual(true, insecure[1].insecure);
 }
 
 test "AtomicSlots enforces admission cap and fails fast without blocking" {
